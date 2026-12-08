@@ -9,7 +9,10 @@ param(
     [string]$InstallRoot,
     [switch]$AllUsers,     # shortcuts for EVERY account on this server (needs admin)
     [switch]$Uninstall,
-    [switch]$RemoveCache
+    [switch]$RemoveCache,
+    # Also creates a second shortcut 'Server Wizard (Certificates)' that starts
+    # the app with -EnableCertDeployment (the only mode that changes servers)
+    [switch]$EnableCertDeployment
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,16 +37,18 @@ if ($AllUsers) {
     }
     $DesktopLnk = 'C:\Users\Public\Desktop\Server Wizard.lnk'
     $StartLnk   = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Server Wizard.lnk'
+    $CertLnk    = 'C:\Users\Public\Desktop\Server Wizard (Certificates).lnk'
 }
 else {
     $DesktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Server Wizard.lnk'
     $StartLnk   = Join-Path ([Environment]::GetFolderPath('StartMenu')) 'Programs\Server Wizard.lnk'
+    $CertLnk    = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Server Wizard (Certificates).lnk'
 }
 
 # --- Uninstall -------------------------------------------------------------
 if ($Uninstall) {
     Write-Host "Uninstalling Server Wizard..." -ForegroundColor Cyan
-    Remove-Item -Path $DesktopLnk, $StartLnk -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $DesktopLnk, $StartLnk, $CertLnk -Force -ErrorAction SilentlyContinue
     Remove-Item -Path $AppDir -Recurse -Force -ErrorAction SilentlyContinue
     if ($RemoveCache) {
         Remove-Item -Path (Join-Path $InstallRoot 'ScanCache.xml'),
@@ -120,7 +125,7 @@ try {
     Write-Host "Building ServerWizard.exe..." -ForegroundColor Cyan
     Invoke-ps2exe -InputFile $SourcePs1 -OutputFile $ExePath `
         -NoConsole -STA -IconFile $IconPath `
-        -Title "Server Wizard" -Product "Server Wizard" -Version "1.7.1.0" -ErrorAction Stop
+        -Title "Server Wizard" -Product "Server Wizard" -Version "1.8.0.0" -ErrorAction Stop
     $builtExe = Test-Path $ExePath
 }
 catch {
@@ -134,19 +139,23 @@ if (-not $builtExe) {
 # --- Shortcuts (Desktop + Start Menu) --------------------------------------
 Write-Host "Creating shortcuts..." -ForegroundColor Cyan
 $shell = New-Object -ComObject WScript.Shell
-foreach ($lnkPath in @($DesktopLnk, $StartLnk)) {
-    $lnk = $shell.CreateShortcut($lnkPath)
+$lnkList = @(@{ Path = $DesktopLnk; Cert = $false }, @{ Path = $StartLnk; Cert = $false })
+if ($EnableCertDeployment) { $lnkList += @{ Path = $CertLnk; Cert = $true } }
+else { Remove-Item -Path $CertLnk -Force -ErrorAction SilentlyContinue }
+foreach ($l in $lnkList) {
+    $lnk   = $shell.CreateShortcut($l.Path)
+    $extra = if ($l.Cert) { ' -EnableCertDeployment' } else { '' }
     if ($builtExe) {
         $lnk.TargetPath = $ExePath
-        $lnk.Arguments  = ""
+        $lnk.Arguments  = $extra.Trim()
     }
     else {
         $lnk.TargetPath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-        $lnk.Arguments  = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$Ps1Path`""
+        $lnk.Arguments  = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$Ps1Path`"$extra"
     }
     $lnk.WorkingDirectory = $AppDir
     $lnk.IconLocation     = $IconPath
-    $lnk.Description      = "Server Wizard - Windows Server Inventory"
+    $lnk.Description      = if ($l.Cert) { "Server Wizard - with IIS certificate deployment" } else { "Server Wizard - Windows Server Inventory" }
     $lnk.Save()
 }
 
@@ -155,7 +164,7 @@ Write-Host ""
 Write-Host "=== Server Wizard installed ===" -ForegroundColor Green
 Write-Host "  Location : $AppDir"
 Write-Host "  Launcher : $(if ($builtExe) { 'ServerWizard.exe' } else { 'ServerWizard.ps1 (via PowerShell shortcut)' })"
-Write-Host "  Shortcuts: Desktop + Start Menu ('Server Wizard')"
+Write-Host "  Shortcuts: Desktop + Start Menu ('Server Wizard')$(if ($EnableCertDeployment) { " + 'Server Wizard (Certificates)' on the desktop" })"
 Write-Host "  Cache    : $InstallRoot (ScanCache.xml / GroupOverrides.xml)"
 Write-Host ""
 Write-Host "Launch it from the Start Menu or the desktop shortcut." -ForegroundColor Cyan
