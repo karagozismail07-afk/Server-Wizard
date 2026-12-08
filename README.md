@@ -1,8 +1,8 @@
 # Server Wizard
 
-A read-only Windows Server inventory and monitoring tool with a WinForms GUI, written in a single PowerShell script.
+A Windows Server inventory and monitoring tool (read-only by default) with a WinForms GUI, written in a single PowerShell script.
 
-Scan every Windows Server in your Active Directory domain over WinRM and browse the results from one screen: roles, resources, disks, IIS sites, SSL certificates, SQL instances, installed software and more. No agents, no credentials stored, no changes made to any server.
+Scan every Windows Server in your Active Directory domain over WinRM and browse the results from one screen: roles, resources, disks, IIS sites, SSL certificates, SQL instances, installed software and more. No agents, no credentials stored, no changes made to any server - unless you explicitly start it with `-EnableCertDeployment` (see *Certificate Deployment*).
 
 ## Features
 
@@ -33,9 +33,26 @@ Scan every Windows Server in your Active Directory domain over WinRM and browse 
 - **Caching**: results are cached per user (ACL-restricted to the owner) so the app opens instantly with the last inventory; last scan time shown in the status bar
 - **Logging**: every step and every error is written to a per-user log file (`Open Log` button in the app)
 
+## Certificate Deployment (v1.8, opt-in)
+
+Replaces the certificate of existing IIS HTTPS bindings with a new one from a password-protected PFX (for example a renewed, purchased wildcard certificate) on the servers you pick. **Off by default**: the `Certificate Deployment` button exists only when the app is started with `-EnableCertDeployment` (or from the `Server Wizard (Certificates)` shortcut created by `Install-ServerWizard.ps1 -EnableCertDeployment`). Scanning and reporting never call it.
+
+1. **Certificate**: choose the PFX, enter its password and the target store (**Web Hosting** by default, or Personal). It is opened locally only to validate it: private key present, currently valid, Server Authentication usage, DNS names, issuer, chain. Problems block the deployment
+2. **Servers**: IIS servers from the inventory; `Read current bindings` reads every HTTPS binding read-only (site, IP:port:host, SNI, current certificate, expiry). Nothing is ticked. Each binding shows whether the new certificate covers its host name (wildcard aware), shared IP:port endpoints, central certificate store bindings (not supported) and missing admin rights
+3. **Preview** shows exactly which binding goes from which thumbprint to which. Only the ticked bindings change (v1.8.1): when a ticked binding shares a non-SNI IP:port endpoint (e.g. `*:443`) with sites that are not ticked, it is switched to SNI (IIS 8+, host name required) so the other sites keep their certificate. Only bindings without a host name, which cannot be separated, pull the other bindings of that endpoint in
+4. **Apply** (confirmation, default answer *No*): one server at a time, optionally stopping at the first failure:
+   - checks local admin rights and that no binding changed since the preview
+   - backs up the bindings and `netsh http show sslcert` to `%ProgramData%\ServerWizard\CertDeployment` on the target (Administrators / SYSTEM only)
+   - imports the PFX into the chosen store (`LocalMachine\WebHosting` by default) with `Import-PfxCertificate` **without `-Exportable`** (skipped if the certificate is already there), deletes the staged file at once, moves intermediate CA certificates to the CA store and never adds a root to the trusted root store
+   - binds the certificate, then makes a TLS handshake to every changed endpoint (with SNI where the binding uses SNI) and compares the served thumbprint
+   - if anything fails, restores the previous certificate (and the non-SNI setting of bindings switched to SNI) on every binding changed on that server and verifies it again (*RolledBack*); the old certificate is never deleted
+5. **Audit**: one CSV row per binding (time UTC, operator, client, server, site, binding, old / new thumbprint, result, backup file) in `CertDeployment-Audit.csv` in the user's cache folder (`Open audit log` link), plus an Application event log entry on the target (source `ServerWizard`, IDs 7001 applied / 7002 rolled back / 7003 failed)
+
+Security notes: the account running the app must be a local administrator on the targets (use a separate admin account or just-in-time elevation rather than a permanently privileged account). The PFX travels as bytes inside the Kerberos-encrypted WinRM session, never over a file share. The password is a SecureString end to end and is never logged or saved; the PFX bytes and password are wiped when the dialog closes.
+
 ## Security model
 
-- **Read-only by design**: the remote scan block contains zero write operations; sessions are opened with `-NoMachineProfile` so not even a user profile is created on targets
+- **Read-only by design**: the remote scan block contains zero write operations (the opt-in Certificate Deployment above is the only code that changes servers, and it is not loaded into the UI unless enabled); sessions are opened with `-NoMachineProfile` so not even a user profile is created on targets
 - **No credentials asked or stored**: connections use the Kerberos identity of whoever runs the app — everyone sees exactly what their own Windows account is allowed to see
 - **Internet access limited to official lifecycle pages**: inventory traffic stays inside your network (AD + WinRM). Only the machine running the app makes HTTPS GET requests, to an allow-list of vendor hosts (`learn.microsoft.com`, `downloads.mariadb.org`, `www.postgresql.org`, `www.mysql.com`, `www.firebirdsql.org`), redirects to other hosts are refused, and no inventory data is sent. The system proxy is used with the current Windows credentials
 - **Private caches**: each user's scan results and logs are ACL-restricted to that user
