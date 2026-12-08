@@ -40,7 +40,7 @@ function Set-DoubleBuffered($ctrl) {
 }
 
 # --- Version ---------------------------------------------------------------
-$script:AppVersion = '1.8.0'
+$script:AppVersion = '1.8.1'
 
 # --- UI font: Open Sans if installed on this server, else Segoe UI ---------
 $script:FontName = 'Segoe UI'
@@ -3423,14 +3423,15 @@ function Read-PfxInfo([byte[]]$bytes, [System.Security.SecureString]$password) {
 # --- Remote, READ-ONLY: current https bindings of one server ----------------
 # PS 4 compatible (no ::new, no classes).
 $CertAnalyzeBlock = {
-    param([string]$NewThumb)
+    param([string]$NewThumb, [string]$Store)
+    if (-not $Store) { $Store = 'WebHosting' }
     $out = @{ Computer = $env:COMPUTERNAME; IsAdmin = $false; IisVersion = ''; NewCertPresent = $false; Bindings = @(); Error = '' }
     try {
         $id = [Security.Principal.WindowsIdentity]::GetCurrent()
         $out.IsAdmin = (New-Object Security.Principal.WindowsPrincipal ($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         try { $out.IisVersion = "$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\InetStp' -ErrorAction Stop).VersionString)" } catch {}
         if ($NewThumb) {
-            $nc = Get-Item "Cert:\LocalMachine\My\$NewThumb" -ErrorAction SilentlyContinue
+            $nc = Get-Item "Cert:\LocalMachine\$Store\$NewThumb" -ErrorAction SilentlyContinue
             $out.NewCertPresent = [bool]($nc -and $nc.HasPrivateKey)
         }
         Import-Module WebAdministration -ErrorAction Stop
@@ -3464,7 +3465,8 @@ $CertAnalyzeBlock = {
 # PS 4 compatible. Every change on this server is undone if any step fails.
 $CertApplyBlock = {
     param([byte[]]$PfxBytes, [System.Security.SecureString]$PfxPassword, [string]$NewThumb,
-          $Changes, [string]$Operator, [string]$ClientHost, [string]$FallbackSni)
+          $Changes, [string]$Operator, [string]$ClientHost, [string]$FallbackSni, [string]$Store)
+    if (-not $Store) { $Store = 'WebHosting' }
 
     $ErrorActionPreference = 'Stop'
     $steps   = New-Object System.Collections.ArrayList
@@ -3490,6 +3492,14 @@ $CertApplyBlock = {
                 "$($_.bindingInformation)" -eq $bi -and "$($_.ItemXPath)" -match "@name='([^']+)'" -and $matches[1] -eq $site }) | Select-Object -First 1
         if (-not $b) { throw "Binding '$bi' on site '$site' not found" }
         return $b
+    }
+
+    # Changes only the sslFlags attribute of one https binding in applicationHost.config
+    function Set-BindingSslFlags([string]$site, [string]$bi, [int]$flags) {
+        $filter = "system.applicationHost/sites/site[@name='$site']/bindings/binding[@protocol='https' and @bindingInformation='$bi']"
+        Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter $filter -Name 'sslFlags' -Value $flags
+        $now = 0; try { $now = [int](Get-SiteBinding $site $bi).sslFlags } catch {}
+        if ($now -ne $flags) { throw "sslFlags of $site $bi could not be set to $flags (now $now)" }
     }
 
     function Set-BindingCert([string]$site, [string]$bi, [string]$thumb, [string]$store) {
@@ -3593,7 +3603,7 @@ $CertApplyBlock = {
         $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
         $backup = @{
             Time = (Get-Date).ToString('o'); Operator = $Operator; ClientHost = $ClientHost; NewThumbprint = $NewThumb
-            Bindings = @($Changes | ForEach-Object { @{ Site = $_.Site; BindingInformation = $_.BindingInformation; SslFlags = $_.SslFlags; Thumbprint = $_.OldThumb; Store = $_.OldStore } })
+            Bindings = @($Changes | ForEach-Object { @{ Site = $_.Site; BindingInformation = $_.BindingInformation; SslFlags = $_.SslFlags; Thumbprint = $_.OldThumb; Store = $_.OldStore; SwitchToSni = [bool]$_.ToSni } })
             HttpSysSslCert = ((& netsh.exe http show sslcert) | Out-String)
         }
         $res.BackupFile = Join-Path $root "backup_$stamp.json"
@@ -3601,33 +3611,33 @@ $CertApplyBlock = {
         Add-Step "Backup written: $($res.BackupFile)"
 
         # 3. Import the certificate (only if it is not already there)
-        $existing = Get-Item "Cert:\LocalMachine\My\$NewThumb" -ErrorAction SilentlyContinue
+        $existing = Get-Item "Cert:\LocalMachine\$Store\$NewThumb" -ErrorAction SilentlyContinue
         if ($existing -and $existing.HasPrivateKey) {
-            Add-Step "Certificate $NewThumb already in LocalMachine\My - import skipped"
+            Add-Step "Certificate $NewThumb already in LocalMachine\$Store - import skipped"
         }
         else {
             $stDir = Join-Path $root 'Staging'
             Protect-Folder $stDir
             $before = @{}
-            foreach ($c in @(Get-ChildItem Cert:\LocalMachine\My)) { $before["$($c.Thumbprint)".ToUpper()] = $true }
+            foreach ($c in @(Get-ChildItem "Cert:\LocalMachine\$Store")) { $before["$($c.Thumbprint)".ToUpper()] = $true }
             $stage = Join-Path $stDir ("{0}.pfx" -f [guid]::NewGuid().ToString('N'))
             [System.IO.File]::WriteAllBytes($stage, $PfxBytes)
             try {
                 # NO -Exportable: the private key cannot be exported again from this server
-                $imported = @(Import-PfxCertificate -FilePath $stage -CertStoreLocation Cert:\LocalMachine\My -Password $PfxPassword)
+                $imported = @(Import-PfxCertificate -FilePath $stage -CertStoreLocation "Cert:\LocalMachine\$Store" -Password $PfxPassword)
             }
             finally {
                 Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
                 if (-not (Test-Path -LiteralPath $stage)) { Add-Step 'Staged PFX deleted' ; $stage = '' }
             }
-            $nc = Get-Item "Cert:\LocalMachine\My\$NewThumb" -ErrorAction SilentlyContinue
-            if (-not $nc -or -not $nc.HasPrivateKey) { throw "Import finished but $NewThumb with a private key is not in LocalMachine\My" }
+            $nc = Get-Item "Cert:\LocalMachine\$Store\$NewThumb" -ErrorAction SilentlyContinue
+            if (-not $nc -or -not $nc.HasPrivateKey) { throw "Import finished but $NewThumb with a private key is not in LocalMachine\$Store" }
             $res.Imported = $true
-            Add-Step "Imported $NewThumb into LocalMachine\My (private key not exportable)"
+            Add-Step "Imported $NewThumb into LocalMachine\$Store (private key not exportable)"
 
             # CA certificates that came with the PFX: intermediates -> CA store,
             # roots are NOT added to the trusted root store by this tool.
-            $my = New-Object System.Security.Cryptography.X509Certificates.X509Store ('My', 'LocalMachine')
+            $my = New-Object System.Security.Cryptography.X509Certificates.X509Store ($Store, 'LocalMachine')
             $ca = New-Object System.Security.Cryptography.X509Certificates.X509Store ('CA', 'LocalMachine')
             try {
                 $my.Open('ReadWrite'); $ca.Open('ReadWrite')
@@ -3635,7 +3645,7 @@ $CertApplyBlock = {
                     $t = "$($ic.Thumbprint)".ToUpper()
                     if ($t -eq $NewThumb -or $before.ContainsKey($t) -or $ic.HasPrivateKey) { continue }
                     if ("$($ic.Subject)" -ne "$($ic.Issuer)") { $ca.Add($ic); Add-Step "Intermediate moved to CA store: $($ic.Subject)" }
-                    else { Add-Step "Root in PFX not trusted by this tool (removed from My): $($ic.Subject)" }
+                    else { Add-Step "Root in PFX not trusted by this tool (removed from $Store): $($ic.Subject)" }
                     $my.Remove($ic)
                 }
             }
@@ -3643,15 +3653,26 @@ $CertApplyBlock = {
             finally { $my.Close(); $ca.Close() }
         }
 
-        # 4. Bind
+        # 4. Bind. A binding marked ToSni shares an IP:port endpoint with other
+        # sites: it is switched to SNI first, so ONLY this binding gets the new
+        # certificate (hostname:port entry) and the shared IP:port entry - used
+        # by the other sites - is not touched.
+        $effective = @()
         foreach ($ch in @($Changes)) {
-            Set-BindingCert "$($ch.Site)" "$($ch.BindingInformation)" $NewThumb 'My'
             [void]$applied.Add($ch)
-            Add-Step "Bound $NewThumb to $($ch.Site) $($ch.BindingInformation)"
+            $eff = @{}; foreach ($k in $ch.Keys) { $eff[$k] = $ch[$k] }
+            if ($ch.ToSni) {
+                $eff.SslFlags = ([int]$ch.SslFlags -bor 1)
+                Set-BindingSslFlags "$($ch.Site)" "$($ch.BindingInformation)" $eff.SslFlags
+                Add-Step "Switched $($ch.Site) $($ch.BindingInformation) to SNI (other sites on $($ch.IP):$($ch.Port) keep their certificate)"
+            }
+            Set-BindingCert "$($ch.Site)" "$($ch.BindingInformation)" $NewThumb $Store
+            $effective += $eff
+            Add-Step "Bound $NewThumb ($Store) to $($ch.Site) $($ch.BindingInformation)"
         }
 
         # 5. Verify what clients actually receive
-        $fails = @(Test-Endpoints $applied $NewThumb $null)
+        $fails = @(Test-Endpoints $effective $NewThumb $null)
         if ($fails.Count) { throw ("Verification failed: " + ($fails -join ' | ')) }
         Add-Step 'TLS check passed on every changed binding'
         $res.Status = 'Applied'
@@ -3667,7 +3688,17 @@ $CertApplyBlock = {
             for ($i = $applied.Count - 1; $i -ge 0; $i--) {
                 $ch = $applied[$i]
                 $expect["$($ch.Site)|$($ch.BindingInformation)"] = "$($ch.OldThumb)"
-                try { Set-BindingCert "$($ch.Site)" "$($ch.BindingInformation)" "$($ch.OldThumb)" "$($ch.OldStore)"; Add-Step "Restored $($ch.Site) $($ch.BindingInformation) -> '$($ch.OldThumb)'" }
+                try {
+                    if ($ch.ToSni) {
+                        # remove the hostname:port entry (if it was created), then restore the flags;
+                        # the shared IP:port entry was never changed
+                        $cb = Get-SiteBinding "$($ch.Site)" "$($ch.BindingInformation)"
+                        if ([int]$cb.sslFlags -band 1) { try { $cb.RemoveSslCertificate() } catch {} }
+                        Set-BindingSslFlags "$($ch.Site)" "$($ch.BindingInformation)" ([int]$ch.SslFlags)
+                        Add-Step "Restored $($ch.Site) $($ch.BindingInformation) to IP:port (non-SNI)"
+                    }
+                    else { Set-BindingCert "$($ch.Site)" "$($ch.BindingInformation)" "$($ch.OldThumb)" "$($ch.OldStore)"; Add-Step "Restored $($ch.Site) $($ch.BindingInformation) -> '$($ch.OldThumb)'" }
+                }
                 catch { $rbErr += "$($ch.Site) $($ch.BindingInformation): $($_.Exception.Message)" }
             }
             if (-not $rbErr.Count) {
@@ -3741,7 +3772,7 @@ function Show-CertDeployment {
     }
     $treeChecked = @(Get-AllLeafNodes | Where-Object { $_.Checked } | ForEach-Object { Get-LeafName $_ })
 
-    $st = @{ Pfx = $null; Bytes = $null; Pwd = $null; Rows = @(); Busy = $false; Plan = $null }
+    $st = @{ Pfx = $null; Bytes = $null; Pwd = $null; Rows = @(); Busy = $false; Plan = $null; ReadStore = 'WebHosting' }
 
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = 'Certificate Deployment (changes servers)'
@@ -3766,6 +3797,12 @@ function Show-CertDeployment {
     $btnLoad = New-Object System.Windows.Forms.Button
     $btnLoad.Text = 'Open'; $btnLoad.Location = New-Object System.Drawing.Point(802, 33); $btnLoad.Size = New-Object System.Drawing.Size(80, 25)
     $btnLoad.BackColor = $script:ThAccent
+    $lblStore = New-InfoLabel 'Store:'; $lblStore.Location = New-Object System.Drawing.Point(900, 37)
+    $cmbStore = New-Object System.Windows.Forms.ComboBox
+    $cmbStore.DropDownStyle = 'DropDownList'; $cmbStore.Location = New-Object System.Drawing.Point(944, 34); $cmbStore.Size = New-Object System.Drawing.Size(160, 23)
+    [void]$cmbStore.Items.Add('Web Hosting'); [void]$cmbStore.Items.Add('Personal (My)')
+    $cmbStore.SelectedIndex = 0
+    $getStore = { if ($cmbStore.SelectedIndex -eq 1) { 'My' } else { 'WebHosting' } }
 
     $rtbCert = New-Object System.Windows.Forms.RichTextBox
     $rtbCert.Location = New-Object System.Drawing.Point(12, 64); $rtbCert.Size = New-Object System.Drawing.Size(1156, 118)
@@ -3833,7 +3870,7 @@ function Show-CertDeployment {
     $setBusy = {
         param([bool]$b)
         $st.Busy = $b
-        foreach ($c in @($btnBrowse, $btnLoad, $btnRead, $btnSame, $btnNone, $btnPreview, $clbSrv, $grid, $btnClose)) { $c.Enabled = -not $b }
+        foreach ($c in @($btnBrowse, $btnLoad, $cmbStore, $btnRead, $btnSame, $btnNone, $btnPreview, $clbSrv, $grid, $btnClose)) { $c.Enabled = -not $b }
         if ($b) { $btnApply.Enabled = $false }
         else {
             $btnRead.Enabled = [bool]$st.Pfx
@@ -3901,7 +3938,8 @@ function Show-CertDeployment {
             $grid.Rows.Clear(); $st.Rows = @()
             & $log "Reading HTTPS bindings (read-only) on $($targets.Count) server(s)..." $script:ThAccent
             $opt = New-PSSessionOption -NoMachineProfile -OpenTimeout 15000
-            $job = Invoke-Command -ComputerName $targets -ScriptBlock $CertAnalyzeBlock -ArgumentList $st.Pfx.Thumbprint `
+            $st.ReadStore = & $getStore
+            $job = Invoke-Command -ComputerName $targets -ScriptBlock $CertAnalyzeBlock -ArgumentList @($st.Pfx.Thumbprint, $st.ReadStore) `
                 -SessionOption $opt -ThrottleLimit 10 -AsJob -ErrorAction SilentlyContinue
             $r = Receive-JobUi $job 180
             if ($r.Error) { & $log "Connection errors: $($r.Error)" $script:ThBad }
@@ -3911,6 +3949,7 @@ function Show-CertDeployment {
                 if ($o.Error) { & $log "${srv}: $($o.Error)" $script:ThBad }
                 if (-not $o.IsAdmin) { & $log "${srv}: $([Security.Principal.WindowsIdentity]::GetCurrent().Name) is not a local administrator - this server cannot be changed." $script:ThWarn }
                 $bs = @($o.Bindings)
+                $iisMajor = 0; if ("$($o.IisVersion)" -match '(\d+)\.') { $iisMajor = [int]$matches[1] }
                 # endpoints shared by several non-SNI bindings (one http.sys entry)
                 $epCount = @{}
                 foreach ($b in $bs) { if (-not ([int]$b.SslFlags -band 1)) { $ep = "$($b.IP):$($b.Port)"; $epCount[$ep] = 1 + [int]$epCount[$ep] } }
@@ -3921,15 +3960,21 @@ function Show-CertDeployment {
                     $notes = @(); $blocked = $false
                     if ($flags -band 2) { $notes += 'Central certificate store - not supported'; $blocked = $true }
                     if (-not $o.IsAdmin) { $notes += 'No admin rights'; $blocked = $true }
-                    if ("$($b.Thumbprint)" -eq $st.Pfx.Thumbprint) { $notes += 'Already uses this certificate'; $blocked = $true }
+                    if ("$($b.Thumbprint)" -eq $st.Pfx.Thumbprint -and "$($b.Store)" -eq $st.ReadStore) { $notes += 'Already uses this certificate'; $blocked = $true }
+                    elseif ("$($b.Thumbprint)" -eq $st.Pfx.Thumbprint) { $notes += "Same certificate from store $($b.Store) - will use $($st.ReadStore)" }
                     if ($match -eq $false) { $notes += 'Host name NOT covered by the new certificate' }
                     if ($null -eq $match) { $notes += 'No host name (IP:port binding)' }
-                    if (-not ($flags -band 1) -and $epCount["$($b.IP):$($b.Port)"] -gt 1) { $notes += "Shared endpoint $($b.IP):$($b.Port) - all sites on it change" }
+                    $canSni = ($iisMajor -ge 8 -and "$($b.Host)" -ne '')
+                    if (-not ($flags -band 1) -and $epCount["$($b.IP):$($b.Port)"] -gt 1) {
+                        if ($canSni) { $notes += "Shared endpoint $($b.IP):$($b.Port) - switched to SNI if ticked alone" }
+                        else { $notes += "Shared endpoint $($b.IP):$($b.Port) without host name - all sites on it change" }
+                    }
                     if ($o.NewCertPresent) { $notes += 'New cert already on server' }
                     $row = [PSCustomObject]@{
                         Server = $srv; Site = "$($b.Site)"; BindingInformation = "$($b.BindingInformation)"; IP = "$($b.IP)"; Port = [int]$b.Port
                         Host = "$($b.Host)"; SslFlags = $flags; OldThumb = "$($b.Thumbprint)"; OldStore = "$($b.Store)"
                         CertSubject = "$($b.CertSubject)"; CertNotAfter = "$($b.CertNotAfter)"; Match = $match; Blocked = $blocked; Note = ($notes -join '; ')
+                        CanSni = $canSni; ToSni = $false
                     }
                     [void]$rows.Add($row)
                     $mt = if ($null -eq $match) { '-' } elseif ($match) { 'Yes' } else { 'NO' }
@@ -3948,6 +3993,12 @@ function Show-CertDeployment {
         finally { & $setBusy $false }
     })
 
+    $cmbStore.Add_SelectedIndexChanged({
+        if ($st.Rows.Count) {
+            $grid.Rows.Clear(); $st.Rows = @(); & $invalidate; & $setBusy $false
+            & $log "Store changed to $(& $getStore) - read the bindings again." $script:ThWarn
+        }
+    })
     $grid.Add_CurrentCellDirtyStateChanged({ if ($grid.IsCurrentCellDirty) { $grid.CommitEdit('CurrentCellChange') | Out-Null } })
     $grid.Add_CellValueChanged({ param($s, $e) if ($e.RowIndex -ge 0 -and $e.ColumnIndex -eq 0) { & $invalidate } })
 
@@ -3966,13 +4017,21 @@ function Show-CertDeployment {
             if (-not $st.Pfx) { throw 'Open a valid PFX first.' }
             $picked = @(foreach ($gr in $grid.Rows) { if ($gr.Cells['Pick'].Value -eq $true -and -not $gr.Tag.Blocked) { $gr.Tag } })
             if (-not $picked.Count) { throw 'Tick at least one binding.' }
-            # Shared non-SNI endpoint: every binding on it changes, so include them all
-            $added = @()
+            # Shared non-SNI endpoint (one http.sys certificate for all sites on it):
+            # - every binding on it ticked -> update the shared entry
+            # - only some ticked + host name + IIS 8+ -> switch those to SNI, so
+            #   ONLY the ticked bindings change and the others keep their certificate
+            # - no host name -> the shared entry must change: add the others
+            foreach ($r in $st.Rows) { $r.ToSni = $false }
+            $added = @(); $toSni = 0
             foreach ($p in @($picked)) {
                 if ($p.SslFlags -band 1) { continue }
-                foreach ($o in $st.Rows) {
-                    if ($o.Server -eq $p.Server -and -not ($o.SslFlags -band 1) -and $o.IP -eq $p.IP -and $o.Port -eq $p.Port -and -not $o.Blocked -and -not ($picked -contains $o) -and -not ($added -contains $o)) { $added += $o }
-                }
+                $sib = @($st.Rows | Where-Object { $_.Server -eq $p.Server -and -not ($_.SslFlags -band 1) -and $_.IP -eq $p.IP -and $_.Port -eq $p.Port -and -not ($_ -eq $p) })
+                if (-not $sib.Count) { continue }
+                $unpicked = @($sib | Where-Object { -not ($picked -contains $_) })
+                if (-not $unpicked.Count) { continue }
+                if ($p.CanSni) { $p.ToSni = $true; $toSni++ }
+                else { foreach ($o in $unpicked) { if (-not $o.Blocked -and -not ($added -contains $o)) { $added += $o } } }
             }
             $picked += $added
             $plan = [ordered]@{}
@@ -3982,14 +4041,16 @@ function Show-CertDeployment {
             & $log "PREVIEW (nothing changed yet) - new certificate $($st.Pfx.Thumbprint), expires $($st.Pfx.NotAfter.ToString('yyyy-MM-dd'))" $script:ThAccent
             foreach ($srv in $plan.Keys) {
                 & $log "  $srv" $script:ThText
-                & $log "    import PFX into LocalMachine\My (key not exportable) unless already present; backup to ProgramData\ServerWizard\CertDeployment" $script:ThMuted
+                & $log "    import PFX into LocalMachine\$($st.ReadStore) (key not exportable) unless already present; backup to ProgramData\ServerWizard\CertDeployment" $script:ThMuted
                 foreach ($p in $plan[$srv]) {
                     $warn = if ($p.Match -eq $false) { '   [HOST NAME NOT COVERED]' } else { '' }
                     $old  = if ($p.OldThumb) { $p.OldThumb } else { '(none)' }
-                    & $log "    $($p.Site)  $($p.BindingInformation)  $old -> $($st.Pfx.Thumbprint)$warn" $(if ($warn) { $script:ThBad } else { $script:ThText })
+                    $sniTxt = if ($p.ToSni) { '   [switch to SNI - other sites on this IP:port unchanged]' } else { '' }
+                    & $log "    $($p.Site)  $($p.BindingInformation)  $old -> $($st.Pfx.Thumbprint)$sniTxt$warn" $(if ($warn) { $script:ThBad } elseif ($sniTxt) { $script:ThWarn } else { $script:ThText })
                 }
             }
-            if ($added.Count) { & $log "$($added.Count) binding(s) added because they share an IP:port endpoint with a ticked binding." $script:ThWarn }
+            if ($added.Count) { & $log "$($added.Count) binding(s) added: they share an IP:port endpoint without a host name, so they cannot be separated." $script:ThWarn }
+            if ($toSni) { & $log "$toSni binding(s) will be switched to SNI so that only the ticked binding changes. Clients without SNI support (very old) would get the other certificate." $script:ThWarn }
             & $log "Order: one server at a time, TLS check after binding, automatic rollback on that server if the check fails." $script:ThMuted
             $btnApply.Enabled = $true
         }
@@ -4017,7 +4078,7 @@ function Show-CertDeployment {
             foreach ($srv in @($st.Plan.Keys)) {
                 $changes = @($st.Plan[$srv] | ForEach-Object {
                     @{ Site = $_.Site; BindingInformation = $_.BindingInformation; IP = $_.IP; Port = $_.Port; Host = $_.Host
-                       SslFlags = $_.SslFlags; OldThumb = $_.OldThumb; OldStore = $_.OldStore } })
+                       SslFlags = $_.SslFlags; OldThumb = $_.OldThumb; OldStore = $_.OldStore; ToSni = [bool]$_.ToSni } })
                 if ($stop) {
                     $summary.Skipped++
                     foreach ($c in $changes) { Write-CertAudit $srv $c $st.Pfx.Thumbprint 'Skipped' 'Stopped after an earlier failure' '' }
@@ -4027,7 +4088,7 @@ function Show-CertDeployment {
                 & $log "$srv : applying $($changes.Count) binding(s)..." $script:ThAccent
                 $opt = New-PSSessionOption -NoMachineProfile -OpenTimeout 15000
                 $job = Invoke-Command -ComputerName $srv -ScriptBlock $CertApplyBlock -SessionOption $opt -AsJob -ErrorAction SilentlyContinue `
-                    -ArgumentList @($st.Bytes, $st.Pwd, $st.Pfx.Thumbprint, $changes, $operator, $env:COMPUTERNAME, $fallback)
+                    -ArgumentList @($st.Bytes, $st.Pwd, $st.Pfx.Thumbprint, $changes, $operator, $env:COMPUTERNAME, $fallback, $st.ReadStore)
                 $r = Receive-JobUi $job 300
                 $o = @($r.Output | Where-Object { $_ -and $_.PSObject.Properties['Status'] }) | Select-Object -First 1
                 if (-not $o) {
@@ -4066,7 +4127,7 @@ function Show-CertDeployment {
 
     $dlg.Add_FormClosing({ param($s, $e) if ($st.Busy) { $e.Cancel = $true } })
 
-    $dlg.Controls.AddRange(@($t1, $txtPfx, $btnBrowse, $lblPwd, $txtPwd, $btnLoad, $rtbCert, $t2, $t3, $clbSrv, $btnRead,
+    $dlg.Controls.AddRange(@($t1, $txtPfx, $btnBrowse, $lblPwd, $txtPwd, $btnLoad, $lblStore, $cmbStore, $rtbCert, $t2, $t3, $clbSrv, $btnRead,
         $grid, $btnSame, $btnNone, $chkStop, $rtbLog, $lnkAudit, $btnPreview, $btnApply, $btnClose))
     Set-DarkTheme $dlg
     $rtbCert.BackColor = $script:ThPanel; $rtbLog.BackColor = $script:ThPanel
